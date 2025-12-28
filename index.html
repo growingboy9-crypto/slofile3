@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Slow-Mo GO! High-FPS Auto Saver</title>
+  <style>
+    body { margin:0; background:#000; font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif; overflow:hidden; }
+    #vid { position:fixed; inset:0; width:100vw; height:100vh; object-fit:cover; background:#000; }
+    #status {
+      position: fixed; top: 10px; left: 10px; z-index: 150;
+      background: rgba(0,0,0,0.65); color:#fff; padding: 10px 12px;
+      border-radius: 10px; font-size: 13px; line-height: 1.35;
+      white-space: pre-wrap; user-select:none; max-width: calc(100vw - 20px);
+    }
+    #msg {
+      position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      font-size: 44px; font-weight: 900; text-align: center; color: #0f0;
+      background: rgba(0,0,0,0.75); padding: 26px 42px; border-radius: 22px;
+      z-index: 10; display: none; user-select: none;
+    }
+    #msg small { font-size:18px; font-weight:650; opacity:.85; display:block; margin-top:10px; line-height:1.35; }
+    #msg .big { font-size: 120px; line-height:1; display:block; }
+    #startBtn {
+      position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      font-size: 30px; padding: 22px 38px; background:#0f0; color:#000;
+      border:none; border-radius:18px; font-weight:900; z-index:20;
+    }
+    #actionArea { position: fixed; bottom: 18px; left:0; right:0; text-align:center; z-index:100; display:none; }
+    #recordBtn, #stopBtn {
+      font-size: 18px; padding: 14px 22px; margin: 6px;
+      border-radius: 12px; border:none; font-weight:900;
+    }
+    #recordBtn { background: rgba(0,255,0,0.9); color:#000; }
+    #stopBtn { background: rgba(255,0,0,0.9); color:#fff; }
+    #debug {
+      position: fixed; bottom:0; left:0; right:0; z-index:200;
+      background: rgba(0,0,0,0.92); color:#ff0; font-size:13px;
+      padding: 10px 12px; max-height: 26vh; overflow:auto; white-space: pre-wrap;
+      display:none;
+    }
+  </style>
+</head>
+<body>
+  <video id="vid" playsinline muted autoplay></video>
+  <div id="status">Idle</div>
+
+  <button id="startBtn">START CAMERA</button>
+  <div id="msg"></div>
+
+  <div id="actionArea">
+    <button id="recordBtn">RECORD</button>
+    <button id="stopBtn">STOP PROGRAM</button>
+  </div>
+
+  <div id="debug"></div>
+
+<script>
+(() => {
+  const V = document.getElementById('vid');
+  const msgEl = document.getElementById('msg');
+  const statusEl = document.getElementById('status');
+  const debugEl = document.getElementById('debug');
+  const startBtn = document.getElementById('startBtn');
+  const actionAreaEl = document.getElementById('actionArea');
+  const recordBtn = document.getElementById('recordBtn');
+  const stopBtn = document.getElementById('stopBtn');
+
+  let stream = null;
+  let recorder = null;
+  let chunks = [];
+  let audioCtx = null;
+  let supportedMimeType = null;
+
+  let recordingCount = 0;
+  let stopped = false;
+
+  // For “late resolving” getUserMedia calls: newer attemptId wins.
+  let activeAttemptId = 0;
+
+  // SpeechRecognition optional
+  let recognition = null;
+  let listeningArmed = false;
+
+  // --- Debug toggle: triple tap ---
+  let tapCount = 0, tapTimer = null;
+  document.body.addEventListener('touchstart', () => {
+    tapCount++;
+    clearTimeout(tapTimer);
+    tapTimer = setTimeout(() => (tapCount = 0), 400);
+    if (tapCount >= 3) {
+      debugEl.style.display = (debugEl.style.display === 'none' ? 'block' : 'none');
+      tapCount = 0;
+    }
+  }, { passive:true });
+
+  function log(line) {
+    debugEl.textContent += line + "\n";
+    debugEl.scrollTop = debugEl.scrollHeight;
+  }
+
+  function setStatus(lines) {
+    statusEl.textContent = Array.isArray(lines) ? lines.join("\n") : String(lines);
+  }
+
+  function showMsg(html, show = true) {
+    msgEl.innerHTML = html;
+    msgEl.style.display = show ? 'block' : 'none';
+  }
+
+  function ensureAudio() {
+    if (audioCtx) return;
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+    catch {}
+  }
+
+  async function resumeAudioIfNeeded() {
+    if (!audioCtx) return;
+    if (audioCtx.state === 'suspended') { try { await audioCtx.resume(); } catch {} }
+  }
+
+  function beep(freq=880, dur=0.12, gainVal=0.35) {
+    if (!audioCtx) return;
+    try {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.value = gainVal;
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      osc.start(now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.stop(now + dur);
+    } catch {}
+  }
+
+  function pickSupportedMimeType() {
+    const types = [
+      'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
+      'video/mp4',
+      'video/webm; codecs="vp9, opus"',
+      'video/webm; codecs="vp8, opus"',
+      'video/webm'
+    ];
+    supportedMimeType = null;
+    if (!window.MediaRecorder) return;
+    for (const t of types) {
+      if (MediaRecorder.isTypeSupported(t)) { supportedMimeType = t; break; }
+    }
+    log('mimeType=' + (supportedMimeType || 'default'));
+  }
+
+  function getTrackInfo(s) {
+    const track = s.getVideoTracks()[0];
+    const settings = track?.getSettings ? track.getSettings() : {};
+    return {
+      fps: Math.round(settings.frameRate || 0),
+      w: Math.round(settings.width || 0),
+      h: Math.round(settings.height || 0),
+      settings
+    };
+  }
+
+  function fmtReq(video) {
+    const fr = video?.frameRate ? JSON.stringify(video.frameRate) : 'none';
+    const w = video?.width ? JSON.stringify(video.width) : 'none';
+    const h = video?.height ? JSON.stringify(video.height) : 'none';
+    return `frameRate=${fr} width=${w} height=${h}`;
+  }
+
+  async function gumWithTimeout(constraints, timeoutMs, label) {
+    const attemptId = ++activeAttemptId;
+
+    setStatus([
+      'Requesting…',
+      label,
+      'Requested: ' + fmtReq(constraints.video)
+    ]);
+    log('---');
+    log('Attempt ' + attemptId + ': ' + label);
+    log('Constraints: ' + JSON.stringify(constraints, null, 2));
+
+    const gumPromise = navigator.mediaDevices.getUserMedia(constraints);
+
+    // If it resolves late after we moved on, stop it immediately.
+    gumPromise.then((lateStream) => {
+      if (attemptId !== activeAttemptId) {
+        try { lateStream.getTracks().forEach(t => t.stop()); } catch {}
+        log('Late stream resolved; stopped tracks for attempt ' + attemptId);
+      }
+    }).catch(() => {});
+
+    const timeoutPromise = new Promise((_, rej) =>
+      setTimeout(() => rej(new Error('getUserMedia timeout')), timeoutMs)
+    );
+
+    const s = await Promise.race([gumPromise, timeoutPromise]);
+    if (attemptId !== activeAttemptId) {
+      // We got superseded; don’t use it.
+      try { s.getTracks().forEach(t => t.stop()); } catch {}
+      return null;
+    }
+    return s;
+  }
+
+  function stopStream(s) {
+    try { s?.getTracks?.().forEach(t => t.stop()); } catch {}
+  }
+
+  async function warmupOpenCamera() {
+    // This avoids “hang on start” by getting *some* stream first.
+    const constraints = { video: { facingMode: 'environment' }, audio: false };
+    const s = await gumWithTimeout(constraints, 15000, 'Warm-up (no fps/res constraints)');
+    return s;
+  }
+
+  async function upgradeToHighFpsIfPossible() {
+    // IMPORTANT: avoid frameRate: { exact: … } here; it can hang on iOS.
+    // Use ideal/max, then verify actual fps and accept/reject.
+    const attempts = [
+      { label: 'Try 240fps @ 720p (ideal/max)',
+        minAcceptFps: 180,
+        video: { facingMode:'environment', width:{ ideal:1280 }, height:{ ideal:720 }, frameRate:{ ideal:240, max:240 } }
+      },
+      { label: 'Try 240fps @ 1080p (ideal/max)',
+        minAcceptFps: 180,
+        video: { facingMode:'environment', width:{ ideal:1920 }, height:{ ideal:1080 }, frameRate:{ ideal:240, max:240 } }
+      },
+      { label: 'Try 120fps @ 1080p (ideal/max)',
+        minAcceptFps: 90,
+        video: { facingMode:'environment', width:{ ideal:1920 }, height:{ ideal:1080 }, frameRate:{ ideal:120, max:120 } }
+      },
+      { label: 'Try 120fps @ 720p (ideal/max)',
+        minAcceptFps: 90,
+        video: { facingMode:'environment', width:{ ideal:1280 }, height:{ ideal:720 }, frameRate:{ ideal:120, max:120 } }
+      },
+      { label: 'Try 60fps @ 1080p (ideal/max)',
+        minAcceptFps: 50,
+        video: { facingMode:'environment', width:{ ideal:1920 }, height:{ ideal:1080 }, frameRate:{ ideal:60, max:60 } }
+      }
+    ];
+
+    for (const a of attempts) {
+      if (stopped) return;
+
+      let s = null;
+      try {
+        s = await gumWithTimeout({ video: a.video, audio: false }, 6000, a.label);
+      } catch (e) {
+        log(a.label + ' failed/timeout: ' + (e?.message || e));
+        continue;
+      }
+      if (!s) continue;
+
+      const info = getTrackInfo(s);
+      setStatus([
+        'Attempt result',
+        a.label,
+        'Requested: ' + fmtReq(a.video),
+        `Got: ${info.fps || '?'} fps @ ${info.w || '?'}x${info.h || '?'}`
+      ]);
+      log('Got settings=' + JSON.stringify(info.settings));
+
+      if (info.fps && info.fps >= a.minAcceptFps) {
+        // Swap streams
+        const old = stream;
+        stream = s;
+        stopStream(old);
+
+        // Update preview
+        V.srcObject = stream;
+        try { V.play(); } catch {}
+        showMsg(`Camera set<br><small>Requested: ${fmtReq(a.video)}<br>Got: ${info.fps} fps @ ${info.w}x${info.h}</small>`, true);
+
+        return;
+      }
+
+      // Not good enough; discard and keep trying
+      stopStream(s);
+      log(`Rejected: ${info.fps}fps < minAcceptFps ${a.minAcceptFps}`);
+    }
+
+    log('No high-FPS upgrade achieved; staying on warm-up stream.');
+  }
+
+  function setupSpeechRecognitionIfAvailable() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { recognition = null; log('SpeechRecognition not available'); return; }
+
+    recognition = new SR();
+    recognition.lang = 'en-US';
+    recognition.continuous = false;
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onresult = (e) => {
+      const said = (e?.results?.[0]?.[0]?.transcript || '').toLowerCase();
+      log('Heard: ' + said);
+      if (said.includes('go')) {
+        listeningArmed = false;
+        try { recognition.stop(); } catch {}
+        beginCountdownThenRecord();
+      } else {
+        setTimeout(armListening, 200);
+      }
+    };
+
+    recognition.onerror = (e) => {
+      log('Speech error: ' + (e?.error || 'unknown'));
+      setTimeout(armListening, 400);
+    };
+
+    recognition.onend = () => {
+      if (listeningArmed && !stopped) setTimeout(armListening, 250);
+    };
+
+    log('SpeechRecognition ready');
+  }
+
+  function currentReqGotLines() {
+    const info = stream ? getTrackInfo(stream) : { fps:0, w:0, h:0 };
+    return [
+      `Got: ${info.fps || '?'} fps @ ${info.w || '?'}x${info.h || '?'}`
+    ];
+  }
+
+  function armListening() {
+    if (stopped) return;
+    actionAreaEl.style.display = 'block';
+
+    if (!recognition) {
+      showMsg(`Tap RECORD<br><small>${currentReqGotLines().join('<br>')}</small>`, true);
+      return;
+    }
+
+    showMsg(`Listening…<br><small>Say “GO”<br>${currentReqGotLines().join('<br>')}</small>`, true);
+    listeningArmed = true;
+
+    try { recognition.start(); }
+    catch { setTimeout(() => { if (!stopped && listeningArmed) armListening(); }, 300); }
+  }
+
+  async function beginCountdownThenRecord() {
+    if (stopped) return;
+    await resumeAudioIfNeeded();
+    actionAreaEl.style.display = 'none';
+
+    let seconds = 10;
+    const tick = () => {
+      if (stopped) return;
+      const info = stream ? getTrackInfo(stream) : { fps:0, w:0, h:0 };
+      showMsg(`<span class="big">${seconds}</span><small>Got: ${info.fps || '?'} fps @ ${info.w || '?'}x${info.h || '?'}</small>`, true);
+      if (seconds <= 3 && seconds > 0) beep(440, 0.10, 0.30);
+      if (seconds <= 0) { startRecording(); return; }
+      seconds--;
+      setTimeout(tick, 1000);
+    };
+    tick();
+  }
+
+  function startRecording() {
+    if (stopped) return;
+    if (!stream) { showMsg('No camera stream', true); return; }
+    if (!window.MediaRecorder) { showMsg('MediaRecorder not supported', true); return; }
+
+    chunks = [];
+    beep(880, 0.18, 0.45);
+
+    try {
+      const opts = supportedMimeType ? { mimeType: supportedMimeType } : {};
+      recorder = new MediaRecorder(stream, opts);
+    } catch (e) {
+      log('MediaRecorder error: ' + e);
+      showMsg('Recorder error', true);
+      setTimeout(armListening, 800);
+      return;
+    }
+
+    recorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+    recorder.onstop = () => { beep(660, 0.14, 0.40); handleRecordingComplete(); };
+
+    recorder.start(500);
+
+    let seconds = 9;
+    const interval = setInterval(() => {
+      if (stopped) { clearInterval(interval); return; }
+      const info = getTrackInfo(stream);
+      showMsg(
+        `<span class="big" style="color:#f00;">●</span>
+         <div style="font-size:44px;font-weight:900;">${seconds}</div>
+         <small>recording<br>Got: ${info.fps || '?'} fps @ ${info.w || '?'}x${info.h || '?'}</small>`,
+        true
+      );
+      seconds--;
+      if (seconds < 0) {
+        clearInterval(interval);
+        try { if (recorder && recorder.state === 'recording') recorder.stop(); } catch {}
+      }
+    }, 1000);
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  function handleRecordingComplete() {
+    if (stopped) return;
+    if (!chunks.length) { showMsg('No video captured', true); setTimeout(armListening, 800); return; }
+
+    const blobType = supportedMimeType || chunks[0]?.type || 'video/webm';
+    const blob = new Blob(chunks, { type: blobType });
+
+    recordingCount++;
+    const info = getTrackInfo(stream);
+    const ext = blobType.includes('mp4') ? 'mp4' : (blobType.includes('webm') ? 'webm' : 'dat');
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const filename = `slowmo_clip_${recordingCount}_${info.fps || 'fps'}_${info.w || 'w'}x${info.h || 'h'}_${ts}.${ext}`;
+
+    showMsg(`Saving file ${recordingCount}…<br><small>${filename}</small>`, true);
+    downloadBlob(blob, filename);
+
+    if (recordingCount % 5 === 0) {
+      actionAreaEl.style.display = 'block';
+      showMsg('5 recordings saved.<br><small>Tap STOP PROGRAM to end<br>or tap RECORD to keep going</small>', true);
+      return;
+    }
+
+    setTimeout(armListening, 1200);
+  }
+
+  function stopProgram() {
+    stopped = true;
+    listeningArmed = false;
+    try { recognition && recognition.stop(); } catch {}
+    try { recorder && recorder.state === 'recording' && recorder.stop(); } catch {}
+    stopStream(stream);
+    stream = null;
+    actionAreaEl.style.display = 'none';
+    showMsg('Program stopped.<br><small>Refresh to restart</small>', true);
+    setStatus('Stopped');
+  }
+
+  startBtn.addEventListener('click', async () => {
+    startBtn.style.display = 'none';
+    showMsg('Starting…', true);
+    setStatus('Starting…');
+
+    ensureAudio();
+    await resumeAudioIfNeeded();
+    pickSupportedMimeType();
+    setupSpeechRecognitionIfAvailable();
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      showMsg('getUserMedia not supported', true);
+      setStatus('getUserMedia not supported');
+      return;
+    }
+
+    // 1) Warm-up open (prevents “hang on start”)
+    try {
+      stream = await warmupOpenCamera();
+    } catch (e) {
+      log('Warm-up failed: ' + (e?.message || e));
+      showMsg('Camera start failed', true);
+      setStatus('Camera start failed');
+      return;
+    }
+
+    // show warm-up actual
+    V.srcObject = stream;
+    try { V.play(); } catch {}
+    const warm = getTrackInfo(stream);
+    setStatus([
+      'Camera open (warm-up)',
+      `Got: ${warm.fps || '?'} fps @ ${warm.w || '?'}x${warm.h || '?'}`
+    ]);
+    showMsg(`Camera open<br><small>Got: ${warm.fps || '?'} fps @ ${warm.w || '?'}x${warm.h || '?'}</small>`, true);
+
+    // 2) Try upgrade to high FPS (non-blocking for user flow)
+    await upgradeToHighFpsIfPossible();
+
+    // Ready
+    const finalInfo = getTrackInfo(stream);
+    setStatus([
+      'Ready',
+      `Got: ${finalInfo.fps || '?'} fps @ ${finalInfo.w || '?'}x${finalInfo.h || '?'}`
+    ]);
+    armListening();
+  });
+
+  recordBtn.addEventListener('click', () => {
+    if (stopped) return;
+    listeningArmed = false;
+    try { recognition && recognition.stop(); } catch {}
+    beginCountdownThenRecord();
+  });
+
+  stopBtn.addEventListener('click', stopProgram);
+})();
+</script>
+</body>
+</html>
